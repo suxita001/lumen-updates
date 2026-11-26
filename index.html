@@ -132,6 +132,19 @@ textarea:focus{outline:none;border-color:var(--a)}
 .inp{width:100%;height:44px;border-radius:10px;background:var(--p2);border:1px solid var(--line);color:var(--t);padding:0 12px;font-size:15px;margin-bottom:8px;-webkit-user-select:text;user-select:text}
 .inp:focus{outline:none;border-color:var(--a)}
 .chk{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--d);margin-top:8px}
+.who{display:flex;align-items:center;gap:8px;background:var(--p);border:1px solid var(--line);border-radius:12px;padding:7px 8px 7px 12px;margin:0 0 12px;font-size:13px}
+.who .t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--d)}
+.who .t b{color:var(--t)}
+.who .r{font-size:11.5px;font-weight:800;padding:3px 8px;border-radius:20px;background:var(--p2);border:1px solid var(--line);white-space:nowrap}
+.who button{height:32px;padding:0 10px;border-radius:9px;background:var(--p2);border:1px solid var(--line);font-weight:700;font-size:12.5px;white-space:nowrap}
+.recent{width:100%;max-width:320px;margin:4px 0 10px;display:flex;flex-direction:column;gap:6px}
+.recent .rl{font-size:12px;color:var(--m);text-align:left}
+.recent button{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;border-radius:12px;background:var(--p2);border:1px solid var(--line);text-align:left}
+.recent button b{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.recent button small{color:var(--m);font-variant-numeric:tabular-nums}
+.recent button i{font-style:normal;color:var(--m);padding:0 4px}
+.fillbtn{height:34px;padding:0 12px;border-radius:10px;background:var(--p2);border:1px solid var(--line);font-weight:700;font-size:13px;white-space:nowrap}
+.fillbtn.on{background:var(--a);border-color:var(--a);color:#fff}
 .offline button{margin-left:8px;color:#fff;background:var(--live);border-radius:8px;padding:4px 10px;font-weight:700;font-size:12px}
 </style>
 </head>
@@ -140,6 +153,7 @@ textarea:focus{outline:none;border-color:var(--a)}
   <img src="icon.svg" alt="">
   <h2>Lumen პულტი</h2>
   <p id="gateTxt">შეიყვანე PIN კოდი — ის ჩანს კომპიუტერზე, ღილაკში „ტელეფონი".</p>
+  <div class="recent hidden" id="recent"></div>
   <input id="nid" class="hidden" autocapitalize="characters" autocomplete="off" placeholder="ID, მაგ. K7F2-QX9P">
   <input id="npw" class="hidden" type="password" autocomplete="current-password" placeholder="პაროლი">
   <input id="pin" inputmode="numeric" maxlength="4" autocomplete="one-time-code" placeholder="••••">
@@ -150,6 +164,7 @@ textarea:focus{outline:none;border-color:var(--a)}
 <header><img src="icon.svg" alt=""><span class="nm">Lumen</span><span class="dot" id="dot"></span><span class="pl" id="plName"></span></header>
 <main>
   <div class="offline hidden" id="offline"><span id="offTxt">კავშირი გაწყდა — ვცდილობ ხელახლა…</span><button id="offGo">🔄 ხელახლა</button></div>
+  <div class="who hidden" id="who"><span class="t" id="whoT"></span><span class="r" id="whoR"></span><button id="whoSw">🔄 სხვა კომპი</button></div>
   <div class="live" id="live"><span class="tag">LIVE</span><span class="lab" id="lLab"></span><div class="txt empty" id="lTxt">ეკრანზე არაფერია</div><div class="blk hidden" id="lBlk">შავი ეკრანი</div></div>
   <div class="cnt"><b id="lName">—</b><span id="lN"></span></div>
   <button class="outbtn hidden" id="outGo"></button>
@@ -173,7 +188,7 @@ textarea:focus{outline:none;border-color:var(--a)}
 
   <div class="tabs"><button data-t="pl" class="on">სერვისი</button><button data-t="sl">სლაიდები</button><button data-t="more">მეტი</button></div>
   <section id="tPl"></section>
-  <section id="tSl" class="hidden"><div class="slides-h"><b id="sName">—</b><button id="sFollow" class="hidden">← LIVE-ზე</button></div><div class="grid" id="sGrid"></div></section>
+  <section id="tSl" class="hidden"><div class="slides-h"><b id="sName">—</b><button id="sFill" class="fillbtn hidden">⤢ ეკრანის შევსება</button><button id="sFollow" class="hidden">← LIVE-ზე</button></div><div class="grid" id="sGrid"></div></section>
   <section id="tMore" class="hidden">
     <div class="card" id="addCard"><h3>➕ დამატება სერვისში</h3>
       <input class="inp" id="aUrl" placeholder="🔗 ლინკი — საიტი ან YouTube" inputmode="url" autocapitalize="off" autocomplete="off">
@@ -228,6 +243,44 @@ textarea:focus{outline:none;border-color:var(--a)}
   const normId = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (NET && qs.get('id')) { const n = NS.get(); const id = normId(qs.get('id')); if (n.id !== id) NS.set({ id }); history.replaceState(null, '', location.pathname); }
   let netPw = null, netUrl = null;
+  // recently used main computers (name + ID + saved key) — one common link, many computers
+  const RL = { get() { try { return JSON.parse(localStorage.getItem('lumen-netlist') || '[]'); } catch (e) { return []; } }, set(v) { localStorage.setItem('lumen-netlist', JSON.stringify(v.slice(0, 8))); } };
+  const fmtId = (id) => (id && id.length === 8 ? id.slice(0, 4) + '-' + id.slice(4) : id || '');
+  let who = null;
+  function showWho(w) {
+    who = w || who;
+    if (!who) return;
+    $('#who').classList.remove('hidden');
+    $('#whoT').innerHTML = '📺 <b>' + esc(who.name || 'მთავარი კომპი') + '</b>' + (who.id ? ' · ' + esc(fmtId(who.id)) : NET ? '' : ' · შიდა ქსელი');
+    const r = who.role === 'pr' ? '📣 PR' : who.role === 'pin' ? '🔢 PIN' : '👑 IT';
+    $('#whoR').textContent = r;
+    $('#whoSw').classList.toggle('hidden', !NET);
+  }
+  function renderRecent() {
+    const box = $('#recent'), list = RL.get();
+    if (!NET || !list.length) { box.classList.add('hidden'); return; }
+    box.classList.remove('hidden');
+    box.innerHTML = '<div class="rl">ბოლოს გამოყენებული:</div>' + list.map((x, i) => `<button data-i="${i}"><span>📺</span><b>${esc(x.name || 'კომპი')}</b><small>${esc(fmtId(x.id))}</small><i data-del="${i}" title="სიიდან წაშლა">✕</i></button>`).join('');
+  }
+  $('#recent').onclick = (e) => {
+    const d = e.target.closest('[data-del]');
+    const list = RL.get();
+    if (d) { list.splice(+d.dataset.del, 1); RL.set(list); renderRecent(); return; }
+    const b = e.target.closest('button[data-i]');
+    if (!b) return;
+    const x = list[+b.dataset.i];
+    if (!x) return;
+    if (x.key) { NS.set({ id: x.id, salt: x.salt, key: x.key }); netPw = null; netUrl = null; $('#pinErr').textContent = 'ვუკავშირდები…'; connect(); }
+    else { NS.set({ id: x.id }); $('#nid').value = fmtId(x.id); $('#npw').value = ''; $('#npw').focus(); }
+  };
+  $('#whoSw').onclick = () => {
+    const w = ws; ws = null;
+    if (w) { w.onclose = null; try { w.close(); } catch (e) {} }
+    netPw = null; netUrl = null; connecting = false; who = null; st = null; slidesCache = {}; openItem = null;
+    $('#who').classList.add('hidden'); $('#offline').classList.add('hidden');
+    NS.set({});
+    showGate();
+  };
   const hex2buf = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16)));
   const buf2hex = (b) => Array.from(new Uint8Array(b)).map((x) => x.toString(16).padStart(2, '0')).join('');
   async function deriveKey(pw, saltHex, iter) {
@@ -254,7 +307,7 @@ textarea:focus{outline:none;border-color:var(--a)}
     return null;
   }
   if (NET) {
-    $('#gateTxt').textContent = 'შეიყვანე მთავარი კომპიუტერის ID და პაროლი — ერთხელ, მერე დაიმახსოვრებს.';
+    $('#gateTxt').textContent = 'შეიყვანე მთავარი კომპიუტერის ID და პაროლი (IT ან PR) — მერე დაიმახსოვრებს.';
     $('#pin').classList.add('hidden'); $('#nid').classList.remove('hidden'); $('#npw').classList.remove('hidden');
   }
   let ws = null, st = null, retry = 0, openItem = null, slidesCache = {}, timerBase = null;
@@ -265,7 +318,7 @@ textarea:focus{outline:none;border-color:var(--a)}
   function showGate(err) {
     $('#gate').classList.remove('hidden');
     $('#pinErr').textContent = err || '';
-    if (NET) { const n = NS.get(); $('#nid').value = n.id ? n.id.slice(0, 4) + '-' + n.id.slice(4) : ''; $('#npw').value = ''; setTimeout(() => (n.id ? $('#npw') : $('#nid')).focus(), 100); return; }
+    if (NET) { renderRecent(); const n = NS.get(); $('#nid').value = n.id ? n.id.slice(0, 4) + '-' + n.id.slice(4) : ''; $('#npw').value = ''; setTimeout(() => (n.id ? $('#npw') : $('#nid')).focus(), 100); return; }
     setTimeout(() => $('#pin').focus(), 100);
   }
   const netGo = () => {
@@ -286,7 +339,7 @@ textarea:focus{outline:none;border-color:var(--a)}
   setInterval(() => { if (NET && ws && ws.readyState === 1 && ws.last && Date.now() - ws.last > 35000) { try { ws.close(); } catch (e) {} } }, 5000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden && (!ws || ws.readyState > 1)) { retry = 0; connect(); } });
   const ready = () => { retry = 0; woke = false; $('#offTxt').textContent = 'კავშირი გაწყდა — ვცდილობ ხელახლა…'; $('#gate').classList.add('hidden'); $('#dot').className = 'dot on'; $('#offline').classList.add('hidden'); send({ t: 'hello' }); if (openItem) send({ t: 'slides', itemId: openItem }); };
-  const onMsg = (ev) => { let m; try { m = JSON.parse(ev.data); } catch (e) { return; } if (m.t === 'state') { st = m; if (st.media) st.media.at = Date.now(); render(); } if (m.t === 'slides') { slidesCache[m.itemId] = m; renderSlides(); } if (m.t === 'webFrame') webFrame(m); if (m.t === 'webGone') webClose(); if (m.t === 'toast') toast(m.msg); };
+  const onMsg = (ev) => { let m; try { m = JSON.parse(ev.data); } catch (e) { return; } if (m.t === 'state') { st = m; if (st.media) st.media.at = Date.now(); render(); } if (m.t === 'slides') { slidesCache[m.itemId] = m; renderSlides(); } if (m.t === 'webFrame') webFrame(m); if (m.t === 'webGone') webClose(); if (m.t === 'toast') toast(m.msg); if (m.t === 'who') showWho(m); };
   async function connect() {
     if (connecting || (ws && ws.readyState <= 1)) return;
     if (!NET) {
@@ -323,19 +376,22 @@ textarea:focus{outline:none;border-color:var(--a)}
         const cur = NS.get();
         if (netPw) key = await deriveKey(netPw, m.salt, m.iter);
         else if (cur.key && cur.salt === m.salt) key = hex2buf(cur.key);
-        else { netPw = null; NS.set({ id: cur.id }); me.close(); showGate('პაროლი შეიცვალა — ჩაწერე ახალი'); return; }
+        else { netPw = null; NS.set({ id: cur.id }); RL.set(RL.get().map((x) => (x.id === cur.id ? { id: x.id, name: x.name } : x))); me.close(); showGate('პაროლი შეიცვალა — ჩაწერე ახალი'); return; }
         me._k = { salt: m.salt, key: buf2hex(key) };
         me.send(JSON.stringify({ t: 'auth', proof: await hmac(key, m.nonce) }));
       } else if (m.t === 'auth-ok') {
         authed = true; netPw = null;
-        NS.set({ id: NS.get().id, salt: me._k.salt, key: me._k.key });
+        const id0 = NS.get().id;
+        NS.set({ id: id0, salt: me._k.salt, key: me._k.key });
+        RL.set([{ id: id0, name: m.name || '', salt: me._k.salt, key: me._k.key }].concat(RL.get().filter((x) => x.id !== id0)));
+        showWho({ name: m.name, id: m.id || id0, role: m.role });
         ready();
       }
     };
     ws.onclose = (ev) => {
       if (ws !== me) return;
       $('#dot').className = 'dot bad';
-      if (ev.code === 4001) { netPw = null; NS.set({ id: NS.get().id }); showGate('პაროლი არასწორია'); return; }
+      if (ev.code === 4001) { const id1 = NS.get().id; netPw = null; NS.set({ id: id1 }); RL.set(RL.get().map((x) => (x.id === id1 ? { id: x.id, name: x.name } : x))); showGate('პაროლი არასწორია ან შეიცვალა'); return; }
       if (ev.code === 4003) { showGate('ძალიან ბევრი მცდელობა — სცადე 15 წუთში'); return; }
       if (!authed) netUrl = null; // the address may have changed — look it up again
       if (!$('#gate').classList.contains('hidden')) { $('#pinErr').textContent = 'ვერ დავუკავშირდი — მთავარი კომპიუტერი ჩართულია?'; return; }
@@ -572,8 +628,11 @@ textarea:focus{outline:none;border-color:var(--a)}
     const data = id && slidesCache[id];
     $('#sFollow').classList.toggle('hidden', !openItem || !L || openItem === L.itemId);
     const g = $('#sGrid');
-    if (!data) { $('#sName').textContent = id ? 'იტვირთება…' : 'აირჩიე სერვისიდან'; g.innerHTML = ''; return; }
+    if (!data) { $('#sName').textContent = id ? 'იტვირთება…' : 'აირჩიე სერვისიდან'; g.innerHTML = ''; $('#sFill').classList.add('hidden'); return; }
     $('#sName').textContent = data.name;
+    const fb = $('#sFill');
+    fb.classList.toggle('hidden', data.type !== 'image');
+    if (data.type === 'image') { fb.classList.toggle('on', !!data.fill); fb.textContent = data.fill ? '⤢ ავსებს ეკრანს' : '⤢ ეკრანის შევსება'; fb.onclick = () => { send({ t: 'imgFill', id, on: !data.fill }); data.fill = !data.fill; renderSlides(); toast(data.fill ? 'ფოტო მთელ ეკრანს ავსებს' : 'ფოტო მთლიანად ჩანს'); }; }
     const entry = openItem ? openEntry : L && L.entryId;
     g.innerHTML = '';
     data.slides.forEach((s, i) => {
