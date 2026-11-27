@@ -124,6 +124,8 @@ textarea:focus{outline:none;border-color:var(--a)}
 .outbtn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;height:48px;margin:0 0 12px;border-radius:12px;font-weight:800;font-size:15px;background:var(--p2);border:1px solid var(--line)}
 .outbtn.on{background:transparent;border-color:var(--live);color:var(--live)}
 .outbtn.off{background:var(--live);border-color:var(--live);color:#fff}
+.scrw{margin:0 0 12px;padding:10px 12px;border-radius:12px;background:rgba(229,72,77,.14);border:1px solid rgba(229,72,77,.4);color:#ff8a8d;font-size:13px;font-weight:600;display:flex;flex-direction:column;gap:8px}
+.scrw button{height:40px;border-radius:10px;background:var(--live);color:#fff;font-weight:800;font-size:14px;border:0}
 .volbar{display:flex;align-items:center;gap:8px;background:var(--p);border:1px solid var(--line);border-radius:12px;padding:8px 10px;margin:0 0 12px}
 .volbar span{flex:1;min-width:0;font-size:12.5px;color:var(--d);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .volbar button{width:52px;height:44px;border-radius:11px;background:var(--p2);border:1px solid var(--line);font-size:22px;font-weight:800}
@@ -167,6 +169,7 @@ textarea:focus{outline:none;border-color:var(--a)}
   <div class="who hidden" id="who"><span class="t" id="whoT"></span><span class="r" id="whoR"></span><button id="whoSw">🔄 სხვა კომპი</button></div>
   <div class="live" id="live"><span class="tag">LIVE</span><span class="lab" id="lLab"></span><div class="txt empty" id="lTxt">ეკრანზე არაფერია</div><div class="blk hidden" id="lBlk">შავი ეკრანი</div></div>
   <div class="cnt"><b id="lName">—</b><span id="lN"></span></div>
+  <div class="scrw hidden" id="scrW"><span></span><button id="scrFix">🔄 ტელევიზორის თავიდან პოვნა</button></div>
   <button class="outbtn hidden" id="outGo"></button>
   <div class="volbar hidden" id="vb"><span id="vbLab">🔊 ხმა</span><button id="vbDn" aria-label="ჩაწევა">−</button><b id="vbVal">–</b><button id="vbUp" aria-label="აწევა">+</button></div>
   <button class="webbtn hidden" id="webGo">🌐 გვერდის მართვა — დაჭერა, გადახვევა, წერა</button>
@@ -484,7 +487,10 @@ textarea:focus{outline:none;border-color:var(--a)}
     ob.classList.toggle('hidden', typeof st.out !== 'boolean');
     ob.classList.toggle('on', !!st.out); ob.classList.toggle('off', !st.out);
     ob.textContent = st.out ? '📺 ეკრანი ჩართულია — გათიშვა' : '📺 ეკრანზე გამოტანა';
+    $('#scrW').classList.toggle('hidden', !st.scr);
+    if (st.scr) $('#scrW span').textContent = '⚠ ' + st.scr;
   }
+  $('#scrFix').onclick = () => { send({ t: 'screensFix' }); toast('ვეძებ ტელევიზორს…'); };
   $('#outGo').onclick = () => {
     if (!st) return;
     if (st.out && !confirm('ტელევიზორზე/პროექტორზე გამოსახულება გაითიშოს?')) return;
