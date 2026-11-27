@@ -158,7 +158,7 @@ textarea:focus{outline:none;border-color:var(--a)}
   <div class="recent hidden" id="recent"></div>
   <input id="nid" class="hidden" autocapitalize="characters" autocomplete="off" placeholder="ID, მაგ. K7F2-QX9P">
   <input id="npw" class="hidden" type="password" autocomplete="current-password" placeholder="პაროლი">
-  <input id="pin" inputmode="numeric" maxlength="4" autocomplete="one-time-code" placeholder="••••">
+  <input id="pin" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="••••••">
   <div class="err" id="pinErr"></div>
   <button class="btn pr" id="pinGo">შესვლა</button>
 </div>
@@ -238,25 +238,26 @@ textarea:focus{outline:none;border-color:var(--a)}
   const ic = (t) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICON[t] || ICON.song}</svg>`;
 
   // NET = opened from the internet page (https) → connect by ID + password through the main computer's tunnel
-  const NET = location.protocol === 'https:';
   const qs = new URLSearchParams(location.search);
+  const TEST = location.protocol === 'http:' && qs.get('nettest') === '1'; // developer test of the internet login on a local main computer
+  const NET = location.protocol === 'https:' || TEST;
   let pin = qs.get('pin') || localStorage.getItem('lumen-pin') || '';
   if (qs.get('pin')) { localStorage.setItem('lumen-pin', pin); history.replaceState(null, '', location.pathname); }
   const NS = { get() { try { return JSON.parse(localStorage.getItem('lumen-net') || '{}'); } catch (e) { return {}; } }, set(v) { localStorage.setItem('lumen-net', JSON.stringify(v)); } };
   const normId = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (NET && qs.get('id')) { const n = NS.get(); const id = normId(qs.get('id')); if (n.id !== id) NS.set({ id }); history.replaceState(null, '', location.pathname); }
-  let netPw = null, netUrl = null;
+  let netPw = null, netUrl = null, netPub = null;
   // recently used main computers (name + ID + saved key) — one common link, many computers
   const RL = { get() { try { return JSON.parse(localStorage.getItem('lumen-netlist') || '[]'); } catch (e) { return []; } }, set(v) { localStorage.setItem('lumen-netlist', JSON.stringify(v.slice(0, 8))); } };
   const fmtId = (id) => (id && id.length === 8 ? id.slice(0, 4) + '-' + id.slice(4) : id || '');
   let who = null;
   function showWho(w) {
-    who = w || who;
+    who = w ? Object.assign({}, who && w.id === who.id ? who : {}, w, { ok: w.ok != null ? w.ok : who && who.ok }) : who;
     if (!who) return;
     $('#who').classList.remove('hidden');
     $('#whoT').innerHTML = '📺 <b>' + esc(who.name || 'მთავარი კომპი') + '</b>' + (who.id ? ' · ' + esc(fmtId(who.id)) : NET ? '' : ' · შიდა ქსელი');
     const r = who.role === 'pr' ? '📣 PR' : who.role === 'pin' ? '🔢 PIN' : '👑 IT';
-    $('#whoR').textContent = r;
+    $('#whoR').textContent = r + (NET ? (who.ok ? ' 🔐' : who.ok === false ? ' ⚠' : '') : '');
     $('#whoSw').classList.toggle('hidden', !NET);
   }
   function renderRecent() {
@@ -268,12 +269,12 @@ textarea:focus{outline:none;border-color:var(--a)}
   $('#recent').onclick = (e) => {
     const d = e.target.closest('[data-del]');
     const list = RL.get();
-    if (d) { list.splice(+d.dataset.del, 1); RL.set(list); renderRecent(); return; }
+    if (d) { const x0 = list[+d.dataset.del]; if (x0) PINS.drop(x0.id); list.splice(+d.dataset.del, 1); RL.set(list); renderRecent(); return; }
     const b = e.target.closest('button[data-i]');
     if (!b) return;
     const x = list[+b.dataset.i];
     if (!x) return;
-    if (x.key) { NS.set({ id: x.id, salt: x.salt, key: x.key }); netPw = null; netUrl = null; $('#pinErr').textContent = 'ვუკავშირდები…'; connect(); }
+    if (x.tid || x.key) { NS.set(Object.assign({}, x)); netPw = null; netUrl = null; netPub = null; $('#pinErr').textContent = 'ვუკავშირდები…'; connect(); }
     else { NS.set({ id: x.id }); $('#nid').value = fmtId(x.id); $('#npw').value = ''; $('#npw').focus(); }
   };
   $('#whoSw').onclick = () => {
@@ -294,20 +295,44 @@ textarea:focus{outline:none;border-color:var(--a)}
     const k = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
     return buf2hex(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(msg)));
   }
+  /* S-01: each main computer signs its greeting and its published address with its own key (ECDSA P-256).
+     The phone remembers that key per ID (pin) — a different key later = a fake computer → stop. */
+  const PINS = { all() { try { return JSON.parse(localStorage.getItem('lumen-pins') || '{}'); } catch (e) { return {}; } }, get(id) { return this.all()[id] || null; }, set(id, v) { const a = this.all(); a[id] = v; localStorage.setItem('lumen-pins', JSON.stringify(a)); }, drop(id) { const a = this.all(); delete a[id]; localStorage.setItem('lumen-pins', JSON.stringify(a)); } };
+  const b64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+  async function sigOk(pub, text, sig) {
+    try {
+      const k = await crypto.subtle.importKey('spki', b64(pub), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+      return await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, k, b64(sig), new TextEncoder().encode(text));
+    } catch (e) { return false; }
+  }
+  async function fpOf(pub) { const h = buf2hex(await crypto.subtle.digest('SHA-256', b64(pub))).toUpperCase().slice(0, 16); return h.match(/.{4}/g).join('-'); }
+  const addrText = (o) => ['lumen-addr', 2, normId(o.id || ''), o.u, (o.l || []).join(','), o.ts].join('|');
   async function lookup(id) {
     const topic = 'lumen-' + buf2hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('lumen-v1|' + id))).slice(0, 32);
     const r = await fetch((window.LUMEN_NTFY || 'https://ntfy.sh/') + topic + '/json?poll=1&since=all', { cache: 'no-store' });
     const lines = (await r.text()).trim().split('\n').reverse();
     const RE = /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/;
+    const pin = PINS.get(id);
+    let best = null, plain = null, foreign = 0;
+    const keys = new Set();
     for (const l of lines) {
       try {
         const m = JSON.parse(l); if (m.event !== 'message') continue;
         const u = (m.message || '').trim();
-        if (RE.test(u)) return u;
-        const o = JSON.parse(u); if (o && RE.test(o.u || '')) return o.u;
+        if (RE.test(u)) { plain = plain || u; continue; }
+        const o = JSON.parse(u); if (!o || !RE.test(o.u || '')) continue;
+        if (o.sig && o.pub) {
+          if (normId(o.id) !== id || !(await sigOk(o.pub, addrText(o), o.sig))) { foreign++; continue; }
+          keys.add(o.pub);
+          if (pin && pin.pub !== o.pub) { foreign++; continue; }
+          if (!best || o.ts > best.ts) best = { url: o.u, pub: o.pub, ts: o.ts || 0 };
+        } else plain = plain || o.u;
       } catch (e) {}
     }
-    return null;
+    if (best && !pin && keys.size > 1) return { error: '⚠ ამ ID-ზე ორი სხვადასხვა კომპიუტერი წერს — შესაძლოა ერთი ყალბია. დაკავშირება შეჩერდა, სცადე რამდენიმე საათში.' };
+    if (best) return best;
+    if (pin) return { error: foreign ? '⚠ ამ ID-ზე ნაპოვნი მისამართი ამ კომპიუტერის ხელმოწერით არ არის — შესაძლოა ყალბია. დაკავშირება შეჩერდა.' : null };
+    return plain ? { url: plain, pub: null } : { error: null };
   }
   if (NET) {
     $('#gateTxt').textContent = 'შეიყვანე მთავარი კომპიუტერის ID და პაროლი (IT ან PR) — მერე დაიმახსოვრებს.';
@@ -334,7 +359,7 @@ textarea:focus{outline:none;border-color:var(--a)}
   };
   $('#npw').addEventListener('keydown', (e) => { if (e.key === 'Enter') netGo(); });
   $('#nid').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#npw').focus(); });
-  $('#pinGo').onclick = () => { if (NET) { netGo(); return; } const v = $('#pin').value.trim(); if (!/^\d{4}$/.test(v)) { $('#pinErr').textContent = 'შეიყვანე 4 ციფრი'; return; } pin = v; localStorage.setItem('lumen-pin', pin); $('#gate').classList.add('hidden'); connect(); };
+  $('#pinGo').onclick = () => { if (NET) { netGo(); return; } const v = $('#pin').value.trim(); if (!/^\d{4,6}$/.test(v)) { $('#pinErr').textContent = 'შეიყვანე 6 ციფრი'; return; } pin = v; localStorage.setItem('lumen-pin', pin); $('#gate').classList.add('hidden'); connect(); };
   $('#pin').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('#pinGo').click(); });
 
   let connecting = false;
@@ -359,42 +384,64 @@ textarea:focus{outline:none;border-color:var(--a)}
       return;
     }
     const n = NS.get();
-    if (!n.id || (!netPw && !n.key)) { showGate(); return; }
+    if (!n.id || (!netPw && !n.tid && !n.key)) { showGate(); return; }
     connecting = true;
-    try { if (!netUrl) netUrl = await lookup(n.id); } catch (e) { netUrl = null; }
+    let lk = null;
+    try { if (!netUrl) { lk = TEST ? { url: 'test', pub: null } : await lookup(n.id); netUrl = lk.url || null; netPub = lk.pub || null; } } catch (e) { netUrl = null; }
     connecting = false;
     if (!netUrl) {
-      if (!$('#gate').classList.contains('hidden')) { $('#pinErr').textContent = 'ამ ID-ით ჩართული კომპიუტერი ვერ ვიპოვე'; return; }
+      const hard = lk && lk.error;
+      if (hard || !$('#gate').classList.contains('hidden')) { showGate(hard || 'ამ ID-ით ჩართული კომპიუტერი ვერ ვიპოვე'); return; }
       $('#dot').className = 'dot bad'; $('#offline').classList.remove('hidden'); return later();
     }
-    let authed = false;
-    try { ws = new WebSocket(netUrl.replace(/^https:/, 'wss:') + '/ws'); } catch (e) { netUrl = null; return later(); }
+    let authed = false, hello = null, secret = null, viaSes = false;
+    const cn = buf2hex(crypto.getRandomValues(new Uint8Array(16)));
+    try { ws = new WebSocket((TEST ? 'ws://' + location.host : netUrl.replace(/^https:/, 'wss:')) + '/ws?cn=' + cn + (TEST ? '&nettest=1' : '')); } catch (e) { netUrl = null; return later(); }
     const me = ws;
+    const stop = (msg) => { authed = false; me.onclose = null; try { me.close(); } catch (e) {} ws = null; netUrl = null; showGate(msg); };
     ws.onmessage = async (ev) => {
       me.last = Date.now();
       if (authed) return onMsg(ev);
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      const cur = NS.get();
       if (m.t === 'hello') {
-        let key;
-        const cur = NS.get();
-        if (netPw) key = await deriveKey(netPw, m.salt, m.iter);
-        else if (cur.key && cur.salt === m.salt) key = hex2buf(cur.key);
-        else { netPw = null; NS.set({ id: cur.id }); RL.set(RL.get().map((x) => (x.id === cur.id ? { id: x.id, name: x.name } : x))); me.close(); showGate('პაროლი შეიცვალა — ჩაწერე ახალი'); return; }
-        me._k = { salt: m.salt, key: buf2hex(key) };
-        me.send(JSON.stringify({ t: 'auth', proof: await hmac(key, m.nonce) }));
+        hello = m;
+        const pinned = PINS.get(cur.id);
+        if (m.v >= 2 && m.pub && m.sig) {
+          const ok = await sigOk(m.pub, ['lumen-hello', 2, m.id || '', m.nonce, cn, m.salt, m.iter].join('|'), m.sig);
+          if (!ok || normId(m.id) !== cur.id) return stop('⚠ მთავარი კომპის ხელმოწერა არასწორია — დაკავშირება შეჩერდა');
+          if (pinned && pinned.pub !== m.pub) return stop('⚠ ეს არ არის ის კომპიუტერი, რომელსაც ადრე დაუკავშირდი (ანაბეჭდი შეიცვალა). დაკავშირება შეჩერდა. თუ მთავარზე Lumen ხელახლა დაყენდა, წაშალე ის სიიდან (✕) და შედი თავიდან.');
+          if (netPub && netPub !== m.pub) return stop('⚠ მისამართის ჩანაწერი და კომპიუტერის გასაღები არ ემთხვევა — დაკავშირება შეჩერდა');
+        } else if (pinned) return stop('⚠ ეს კომპიუტერი ადრე ხელმოწერით პასუხობდა, ახლა — არა. შესაძლოა ყალბია. დაკავშირება შეჩერდა.');
+        if (netPw) {
+          secret = await deriveKey(netPw, m.salt, m.iter);
+          me.send(JSON.stringify({ t: 'auth', proof: await hmac(secret, m.nonce), keep: true, label: 'ტელეფონი' }));
+        } else if (cur.tid && cur.s) {
+          secret = hex2buf(cur.s); viaSes = true;
+          me.send(JSON.stringify({ t: 'auth', tid: cur.tid, tproof: await hmac(secret, m.nonce), label: 'ტელეფონი' }));
+        } else if (cur.key && cur.salt === m.salt) { // saved before 2.10 — used once, then replaced by a session
+          secret = hex2buf(cur.key);
+          me.send(JSON.stringify({ t: 'auth', proof: await hmac(secret, m.nonce), keep: true, label: 'ტელეფონი' }));
+        } else { netPw = null; NS.set({ id: cur.id }); return stop('ჩაწერე პაროლი'); }
       } else if (m.t === 'auth-ok') {
+        if (hello && hello.v >= 2 && (!m.sproof || (await hmac(secret, 'srv|' + hello.nonce + '|' + cn)) !== m.sproof)) return stop('⚠ მთავარმა კომპმა ვერ დაადასტურა, რომ ნამდვილია — დაკავშირება შეჩერდა');
         authed = true; netPw = null;
-        const id0 = NS.get().id;
-        NS.set({ id: id0, salt: me._k.salt, key: me._k.key });
-        RL.set([{ id: id0, name: m.name || '', salt: me._k.salt, key: me._k.key }].concat(RL.get().filter((x) => x.id !== id0)));
-        showWho({ name: m.name, id: m.id || id0, role: m.role });
+        const id0 = cur.id;
+        let first = false;
+        if (hello && hello.v >= 2 && hello.pub && !PINS.get(id0)) { PINS.set(id0, { pub: hello.pub, fp: await fpOf(hello.pub) }); first = true; }
+        const rec = { id: id0, name: m.name || '', tid: m.tok ? m.tok.tid : cur.tid, s: m.tok ? m.tok.s : cur.s, wk: m.wk || cur.wk };
+        if (!rec.tid) { rec.salt = cur.salt; rec.key = cur.key; } // old main computer without sessions
+        NS.set(rec);
+        RL.set([rec].concat(RL.get().filter((x) => x.id !== id0)));
+        showWho({ name: m.name, id: m.id || id0, role: m.role, ok: !!(hello && hello.v >= 2) });
+        if (first) toast('🔐 კომპი დამახსოვრებულია');
         ready();
       }
     };
     ws.onclose = (ev) => {
       if (ws !== me) return;
       $('#dot').className = 'dot bad';
-      if (ev.code === 4001) { const id1 = NS.get().id; netPw = null; NS.set({ id: id1 }); RL.set(RL.get().map((x) => (x.id === id1 ? { id: x.id, name: x.name } : x))); showGate('პაროლი არასწორია ან შეიცვალა'); return; }
+      if (ev.code === 4001) { const id1 = NS.get().id; netPw = null; const nm = NS.get().name; NS.set({ id: id1 }); RL.set(RL.get().map((x) => (x.id === id1 ? { id: x.id, name: x.name || nm } : x))); showGate(viaSes ? 'შესვლას ვადა გაუვიდა ან გაუქმდა — ჩაწერე პაროლი' : 'პაროლი არასწორია ან შეიცვალა'); return; }
       if (ev.code === 4003) { showGate('ძალიან ბევრი მცდელობა — სცადე 15 წუთში'); return; }
       if (!authed) netUrl = null; // the address may have changed — look it up again
       if (!$('#gate').classList.contains('hidden')) { $('#pinErr').textContent = 'ვერ დავუკავშირდი — მთავარი კომპიუტერი ჩართულია?'; return; }
@@ -413,9 +460,9 @@ textarea:focus{outline:none;border-color:var(--a)}
   async function wake() {
     try {
       const n = NS.get();
-      if (!n.id || !n.key) return;
+      if (!n.id || (!n.wk && !n.key)) return;
       const topic = 'lumen-wake-' + buf2hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('lumen-wake-v1|' + n.id))).slice(0, 32);
-      const wk = hex2buf(await hmac(hex2buf(n.key), 'lumen-wake'));
+      const wk = hex2buf(n.wk || (await hmac(hex2buf(n.key), 'lumen-wake')));
       const ts = Date.now(), nonce = buf2hex(crypto.getRandomValues(new Uint8Array(12)));
       const mac = await hmac(wk, 'wake|' + ts + '|' + nonce);
       const r = await fetch((window.LUMEN_NTFY || 'https://ntfy.sh/') + topic, { method: 'POST', body: JSON.stringify({ ts, n: nonce, mac, from: 'phone' }) });
