@@ -241,8 +241,10 @@ textarea:focus{outline:none;border-color:var(--a)}
   const qs = new URLSearchParams(location.search);
   const TEST = location.protocol === 'http:' && qs.get('nettest') === '1'; // developer test of the internet login on a local main computer
   const NET = location.protocol === 'https:' || TEST;
-  let pin = qs.get('pin') || localStorage.getItem('lumen-pin') || '';
-  if (qs.get('pin')) { localStorage.setItem('lumen-pin', pin); history.replaceState(null, '', location.pathname); }
+  // S-09: the PIN comes in the part after "#" (never sent to any server, not kept in logs); ?pin= still works for old QR codes
+  const hashPin = (new URLSearchParams(location.hash.slice(1))).get('pin');
+  let pin = hashPin || qs.get('pin') || localStorage.getItem('lumen-pin') || '';
+  if (hashPin || qs.get('pin')) { localStorage.setItem('lumen-pin', pin); history.replaceState(null, '', location.pathname + (TEST ? '?nettest=1' : '')); }
   const NS = { get() { try { return JSON.parse(localStorage.getItem('lumen-net') || '{}'); } catch (e) { return {}; } }, set(v) { localStorage.setItem('lumen-net', JSON.stringify(v)); } };
   const normId = (v) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (NET && qs.get('id')) { const n = NS.get(); const id = normId(qs.get('id')); if (n.id !== id) NS.set({ id }); history.replaceState(null, '', location.pathname); }
@@ -294,6 +296,43 @@ textarea:focus{outline:none;border-color:var(--a)}
   async function hmac(keyBytes, msg) {
     const k = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
     return buf2hex(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(msg)));
+  }
+  /* ---------- encrypted channel (S-08) — same as server.js secure(): AES-256-GCM, counter IVs, dir 2 = what we send ---------- */
+  const hmacRaw = async (keyBytes, msg) => { const k = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']); return new Uint8Array(await crypto.subtle.sign('HMAC', k, typeof msg === 'string' ? new TextEncoder().encode(msg) : msg)); };
+  const sha256 = async (b) => new Uint8Array(await crypto.subtle.digest('SHA-256', b));
+  const b64e = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
+  const b64d = (s) => { const bin = atob(s); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; };
+  class SWS {
+    constructor(raw, keyBytes) {
+      this.raw = raw; this.sc = 0; this.rc = 0; this.outQ = Promise.resolve(); this.inQ = Promise.resolve();
+      this.onmessage = null; this.onclose = null; this.onerror = null;
+      this.kp = crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
+      raw.onmessage = (ev) => {
+        const d = ev.data;
+        this.inQ = this.inQ.then(async () => {
+          let pt;
+          try {
+            if (typeof d !== 'string' || d[0] !== '~') throw new Error('plain');
+            pt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: this.iv(1, this.rc) }, await this.kp, b64d(d.slice(1))));
+            this.rc++;
+          } catch (e) { try { raw.close(4006, 'bad message'); } catch (e2) {} return; }
+          if (this.onmessage) { try { this.onmessage({ data: pt }); } catch (e) { console.error(e); } }
+        });
+      };
+      raw.onclose = (e) => { this.inQ.then(() => { if (this.onclose) this.onclose(e); }); };
+      raw.onerror = (e) => { if (this.onerror) this.onerror(e); };
+    }
+    iv(dir, n) { const b = new Uint8Array(12); b[0] = dir; new DataView(b.buffer).setBigUint64(4, BigInt(n)); return b; }
+    get readyState() { return this.raw.readyState; }
+    get bufferedAmount() { return this.raw.bufferedAmount; }
+    send(s) {
+      const n = this.sc++;
+      this.outQ = this.outQ.then(async () => {
+        const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: this.iv(2, n) }, await this.kp, new TextEncoder().encode(String(s))));
+        if (this.raw.readyState === 1) this.raw.send('~' + b64e(ct));
+      });
+    }
+    close(c, r) { try { this.raw.close(c, r); } catch (e) {} }
   }
   /* S-01: each main computer signs its greeting and its published address with its own key (ECDSA P-256).
      The phone remembers that key per ID (pin) — a different key later = a fake computer → stop. */
@@ -394,60 +433,91 @@ textarea:focus{outline:none;border-color:var(--a)}
       if (hard || !$('#gate').classList.contains('hidden')) { showGate(hard || 'ამ ID-ით ჩართული კომპიუტერი ვერ ვიპოვე'); return; }
       $('#dot').className = 'dot bad'; $('#offline').classList.remove('hidden'); return later();
     }
-    let authed = false, hello = null, secret = null, viaSes = false;
+    let authed = false, hello = null, secret = null, viaSes = false, scram = null;
     const cn = buf2hex(crypto.getRandomValues(new Uint8Array(16)));
     try { ws = new WebSocket((TEST ? 'ws://' + location.host : netUrl.replace(/^https:/, 'wss:')) + '/ws?cn=' + cn + (TEST ? '&nettest=1' : '')); } catch (e) { netUrl = null; return later(); }
     const me = ws;
+    let meS = null; // the encrypted wrapper once logged in
+    const isMe = (x) => x === me || (meS && x === meS);
     const stop = (msg) => { authed = false; me.onclose = null; try { me.close(); } catch (e) {} ws = null; netUrl = null; showGate(msg); };
-    ws.onmessage = async (ev) => {
+    const label = 'ტელეფონი';
+    const onRaw = async (ev) => {
       me.last = Date.now();
-      if (authed) return onMsg(ev);
       let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
       const cur = NS.get();
       if (m.t === 'hello') {
         hello = m;
         const pinned = PINS.get(cur.id);
         if (m.v >= 2 && m.pub && m.sig) {
-          const ok = await sigOk(m.pub, ['lumen-hello', 2, m.id || '', m.nonce, cn, m.salt, m.iter].join('|'), m.sig);
+          const ok = await sigOk(m.pub, ['lumen-hello', m.v, m.id || '', m.nonce, cn, m.salt, m.iter].join('|'), m.sig);
           if (!ok || normId(m.id) !== cur.id) return stop('⚠ მთავარი კომპის ხელმოწერა არასწორია — დაკავშირება შეჩერდა');
           if (pinned && pinned.pub !== m.pub) return stop('⚠ ეს არ არის ის კომპიუტერი, რომელსაც ადრე დაუკავშირდი (ანაბეჭდი შეიცვალა). დაკავშირება შეჩერდა. თუ მთავარზე Lumen ხელახლა დაყენდა, წაშალე ის სიიდან (✕) და შედი თავიდან.');
           if (netPub && netPub !== m.pub) return stop('⚠ მისამართის ჩანაწერი და კომპიუტერის გასაღები არ ემთხვევა — დაკავშირება შეჩერდა');
+          if (pinned && pinned.v3 && m.v < 3) return stop('⚠ ეს კომპიუტერი ადრე დაშიფრულ კავშირს იყენებდა, ახლა — არა. დაკავშირება შეჩერდა.');
         } else if (pinned) return stop('⚠ ეს კომპიუტერი ადრე ხელმოწერით პასუხობდა, ახლა — არა. შესაძლოა ყალბია. დაკავშირება შეჩერდა.');
-        if (netPw) {
-          secret = await deriveKey(netPw, m.salt, m.iter);
-          me.send(JSON.stringify({ t: 'auth', proof: await hmac(secret, m.nonce), keep: true, label: 'ტელეფონი' }));
-        } else if (cur.tid && cur.s) {
-          secret = hex2buf(cur.s); viaSes = true;
-          me.send(JSON.stringify({ t: 'auth', tid: cur.tid, tproof: await hmac(secret, m.nonce), label: 'ტელეფონი' }));
-        } else if (cur.key && cur.salt === m.salt) { // saved before 2.10 — used once, then replaced by a session
-          secret = hex2buf(cur.key);
-          me.send(JSON.stringify({ t: 'auth', proof: await hmac(secret, m.nonce), keep: true, label: 'ტელეფონი' }));
-        } else { netPw = null; NS.set({ id: cur.id }); return stop('ჩაწერე პაროლი'); }
+        if (!(+m.iter >= 100000) || !/^[0-9a-f]{32}$/.test(m.salt || '')) return stop('⚠ მთავარი კომპი უცნაურ პარამეტრებს ითხოვს — დაკავშირება შეჩერდა');
+        let tid = null;
+        if (netPw) secret = await deriveKey(netPw, m.salt, m.iter);
+        else if (cur.tid && cur.s) { secret = hex2buf(cur.s); viaSes = true; tid = cur.tid; }
+        else if (cur.key && cur.salt === m.salt) secret = hex2buf(cur.key); // saved before 2.10 — used once, then replaced by a session
+        else { netPw = null; NS.set({ id: cur.id }); return stop('ჩაწერე პაროლი'); }
+        if (m.v >= 3) {
+          const am = ['lumen-auth', 3, m.id || '', m.nonce, cn, m.salt, m.iter, tid || ''].join('|');
+          const ck = await hmacRaw(secret, 'Client Key');
+          const sig = await hmacRaw(await sha256(ck), am);
+          scram = { am, ck };
+          const msg = { t: 'auth', v: 3, proof: buf2hex(ck.map((x, i) => x ^ sig[i])), label, keep: true };
+          if (tid) msg.tid = tid;
+          me.send(JSON.stringify(msg));
+        } else if (tid) me.send(JSON.stringify({ t: 'auth', tid, tproof: await hmac(secret, m.nonce), label }));
+        else me.send(JSON.stringify({ t: 'auth', proof: await hmac(secret, m.nonce), keep: true, label }));
       } else if (m.t === 'auth-ok') {
-        if (hello && hello.v >= 2 && (!m.sproof || (await hmac(secret, 'srv|' + hello.nonce + '|' + cn)) !== m.sproof)) return stop('⚠ მთავარმა კომპმა ვერ დაადასტურა, რომ ნამდვილია — დაკავშირება შეჩერდა');
+        const buffered = [];
+        me.onmessage = (e2) => buffered.push(e2);
+        let w = m;
+        if (scram) {
+          if (m.v !== 3 || !m.sproof || buf2hex(await hmacRaw(await hmacRaw(secret, 'Server Key'), scram.am)) !== m.sproof) return stop('⚠ მთავარმა კომპმა ვერ დაადასტურა, რომ ნამდვილია — დაკავშირება შეჩერდა');
+          meS = new SWS(me, await hmacRaw(scram.ck, 'lumen-channel|' + scram.am), buffered);
+          const early = [];
+          let got = null;
+          w = await new Promise((res) => { const t = setTimeout(() => res(null), 10000); meS.onmessage = (e2) => { if (got) { early.push(e2); return; } clearTimeout(t); try { got = JSON.parse(e2.data); } catch (e) { got = {}; } res(got); }; });
+          if (!w || w.t !== 'welcome') return stop('კავშირი ვერ დამყარდა (დაშიფვრა)');
+          meS.onclose = onClose;
+          meS.onmessage = (e2) => { me.last = Date.now(); meS.last = me.last; onMsg(e2); };
+          ws = meS; meS.last = Date.now();
+          setTimeout(() => { for (const e2 of early) meS.onmessage(e2); }, 0);
+        } else {
+          if (hello && hello.v >= 2 && (!m.sproof || (await hmac(secret, 'srv|' + hello.nonce + '|' + cn)) !== m.sproof)) return stop('⚠ მთავარმა კომპმა ვერ დაადასტურა, რომ ნამდვილია — დაკავშირება შეჩერდა');
+          me.onmessage = (e2) => { me.last = Date.now(); onMsg(e2); };
+          setTimeout(() => { for (const e2 of buffered) me.onmessage(e2); }, 0);
+        }
         authed = true; netPw = null;
         const id0 = cur.id;
         let first = false;
-        if (hello && hello.v >= 2 && hello.pub && !PINS.get(id0)) { PINS.set(id0, { pub: hello.pub, fp: await fpOf(hello.pub) }); first = true; }
-        const rec = { id: id0, name: m.name || '', tid: m.tok ? m.tok.tid : cur.tid, s: m.tok ? m.tok.s : cur.s, wk: m.wk || cur.wk };
+        if (hello && hello.v >= 2 && hello.pub && !PINS.get(id0)) { PINS.set(id0, { pub: hello.pub, fp: await fpOf(hello.pub), v3: !!scram }); first = true; }
+        else if (scram && PINS.get(id0) && !PINS.get(id0).v3) PINS.set(id0, Object.assign(PINS.get(id0), { v3: true }));
+        const rec = { id: id0, name: w.name || '', tid: w.tok ? w.tok.tid : cur.tid, s: w.tok ? w.tok.s : cur.s, wk: w.wk || cur.wk };
         if (!rec.tid) { rec.salt = cur.salt; rec.key = cur.key; } // old main computer without sessions
         NS.set(rec);
         RL.set([rec].concat(RL.get().filter((x) => x.id !== id0)));
-        showWho({ name: m.name, id: m.id || id0, role: m.role, ok: !!(hello && hello.v >= 2) });
+        showWho({ name: w.name, id: w.id || id0, role: w.role, ok: !!scram });
         if (first) toast('🔐 კომპი დამახსოვრებულია');
         ready();
       }
     };
-    ws.onclose = (ev) => {
-      if (ws !== me) return;
+    ws.onmessage = onRaw;
+    const onClose = (ev) => {
+      if (!isMe(ws)) return;
       $('#dot').className = 'dot bad';
       if (ev.code === 4001) { const id1 = NS.get().id; netPw = null; const nm = NS.get().name; NS.set({ id: id1 }); RL.set(RL.get().map((x) => (x.id === id1 ? { id: x.id, name: x.name || nm } : x))); showGate(viaSes ? 'შესვლას ვადა გაუვიდა ან გაუქმდა — ჩაწერე პაროლი' : 'პაროლი არასწორია ან შეიცვალა'); return; }
-      if (ev.code === 4003) { showGate('ძალიან ბევრი მცდელობა — სცადე 15 წუთში'); return; }
+      if (ev.code === 4003) { showGate('ძალიან ბევრი მცდელობა — სცადე მოგვიანებით'); return; }
+      if (ev.code === 4005) { showGate('მთავარ კომპზე Lumen-ის ახალი ვერსიაა — გადატვირთე ეს გვერდი'); return; }
       if (!authed) netUrl = null; // the address may have changed — look it up again
       if (!$('#gate').classList.contains('hidden')) { $('#pinErr').textContent = 'ვერ დავუკავშირდი — მთავარი კომპიუტერი ჩართულია?'; return; }
       $('#offline').classList.remove('hidden');
       later();
     };
+    ws.onclose = onClose;
   }
   let woke = false;
   function later() {
